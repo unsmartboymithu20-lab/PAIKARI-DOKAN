@@ -49,7 +49,13 @@ app.get("/api/ledger",allow("admin","employee"),async(q,r)=>{const x=await pool.
 app.get("/api/dashboard",allow("admin","employee"),async(q,r)=>{const [p,u,o,d]=await Promise.all([pool.query("SELECT COUNT(*) n FROM products WHERE active"),pool.query("SELECT COUNT(*) n FROM users WHERE role='customer' AND status='approved'"),pool.query("SELECT COUNT(*) n,COALESCE(SUM(total),0) sales FROM orders"),pool.query("SELECT COUNT(*) n FROM orders WHERE status='pending'")]);r.json({products:p.rows[0].n,customers:u.rows[0].n,orders:o.rows[0].n,sales:o.rows[0].sales,pending:d.rows[0].n})});
 app.get("/",(q,r)=>r.sendFile(path.join(__dirname,"public","index.html")));app.use(express.static(path.join(__dirname,"public")));
 async function start(){for(const s of schema)await pool.query(s);const starterProducts=[
-["Miniket Rice","RICE-MIN","Rice","kg"],["Masoor Dal","DAL-MAS","Pulses","kg"],["Soybean Oil","OIL-SOY","Cooking Oil","ltr"],["Sugar","SUG-001","Essentials","kg"],["Wheat Flour (Atta)","FLO-ATT","Flour","kg"],["Refined Flour (Maida)","FLO-MAI","Flour","kg"],["Table Salt","SAL-001","Essentials","kg"],["Chanachur","SNK-CHA","Chanachur / Snacks","packet"],["Spicy Mix Snacks","SNK-SNK","Chanachur / Snacks","packet"],["Butter Biscuits","BIS-BUT","Biscuits","carton"],["Tea Biscuits","BIS-TEA","Biscuits","carton"],["Roasted Peanuts","NUT-ROA","Peanuts","packet"],["Salted Peanuts","NUT-SAL","Peanuts","packet"]];
+["Chanachur","SNK-CHA","Chanachur / Snacks","packet"],
+["Spicy Mix Snacks","SNK-SNK","Chanachur / Snacks","packet"],
+["Butter Biscuits","BIS-BUT","Biscuits","carton"],
+["Tea Biscuits","BIS-TEA","Biscuits","carton"],
+["Roasted Peanuts","NUT-ROA","Peanuts","packet"],
+["Salted Peanuts","NUT-SAL","Peanuts","packet"]
+];
 for(const p of starterProducts) await pool.query("INSERT INTO products(name,sku,category,unit,price,stock) VALUES($1,$2,$3,$4,0,0) ON CONFLICT(sku) DO NOTHING",p);
 if(process.env.ADMIN_PASSWORD){const email=(process.env.ADMIN_USERNAME||"admin@paikaridokan.com").toLowerCase(),hash=await bcrypt.hash(process.env.ADMIN_PASSWORD,12);await pool.query("INSERT INTO users(name,email,password_hash,role,status) VALUES('Paikari Dokan Admin',$1,$2,'admin','approved') ON CONFLICT(email) DO UPDATE SET role='admin',status='approved',password_hash=EXCLUDED.password_hash",[email,hash]);}else{console.warn("ADMIN_PASSWORD not set; admin login not provisioned yet.");}const port=process.env.PORT||10000;app.listen(port,()=>console.log("PAIKARI DOKAN ready on "+port))}
 start().catch(e=>{console.error("Startup failed:",e.message);process.exit(1)});
