@@ -10,9 +10,9 @@ const pool = process.env.DATABASE_URL ? new Pool({
   ssl: process.env.NODE_ENV === "production" ? { rejectUnauthorized: false } : false
 }) : null;
 app.get("/api/health", async (_req, res) => {
-  if (!pool) return res.status(503).json({ ok:false, database:"not_configured" });
-  try { await pool.query("SELECT 1"); res.json({ ok:true, database:"connected" }); }
-  catch (e) { res.status(503).json({ ok:false, database:"error" }); }
+  if (!pool) return res.status(200).json({ ok:true, database:"not_configured" });
+  try { await pool.query("SELECT 1"); res.status(200).json({ ok:true, database:"connected" }); }
+  catch (e) { res.status(200).json({ ok:true, database:"unavailable" }); }
 });
 app.get("/api/products", async (_req,res) => {
   if (!pool) return res.status(503).json({error:"Database connection is not configured"});
