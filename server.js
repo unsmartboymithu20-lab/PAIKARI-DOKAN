@@ -1,34 +1,31 @@
-const express = require("express");
-const helmet = require("helmet");
-const { Pool } = require("pg");
-const path = require("path");
-const app = express();
-app.use(helmet({ contentSecurityPolicy: false }));
-app.use(express.json());
-const pool = process.env.DATABASE_URL ? new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: process.env.NODE_ENV === "production" ? { rejectUnauthorized: false } : false
-}) : null;
-app.get("/api/health", async (_req, res) => {
-  if (!pool) return res.status(200).json({ ok:true, database:"not_configured" });
-  try { await pool.query("SELECT 1"); res.status(200).json({ ok:true, database:"connected" }); }
-  catch (e) { res.status(200).json({ ok:true, database:"unavailable" }); }
-});
-app.get("/api/products", async (_req,res) => {
-  if (!pool) return res.status(503).json({error:"Database connection is not configured"});
-  try { const r=await pool.query("SELECT id,name,unit,price,stock FROM products ORDER BY id DESC"); res.json(r.rows); }
-  catch(e) { res.status(500).json({error:"Could not load products"}); }
-});
-app.post("/api/products", async (req,res) => {
-  if (!pool) return res.status(503).json({error:"Database connection is not configured"});
-  const {name,unit="পিস",price=0,stock=0}=req.body||{};
-  if (!name || !String(name).trim()) return res.status(400).json({error:"পণ্যের নাম দিন"});
-  try {
-    const r=await pool.query("INSERT INTO products(name,unit,price,stock) VALUES($1,$2,$3,$4) RETURNING *",[String(name).trim(),unit,Number(price)||0,Number(stock)||0]);
-    res.status(201).json(r.rows[0]);
-  } catch(e) { res.status(500).json({error:"পণ্য সংরক্ষণ করা যায়নি"}); }
-});
-app.get("/", (_req,res)=>res.sendFile(path.join(__dirname,"public","index.html")));
-app.use(express.static(path.join(__dirname,"public")));
-const port=process.env.PORT||10000;
-app.listen(port,()=>console.log("Paikari Dokan listening on "+port));
+const express=require("express"),helmet=require("helmet"),bcrypt=require("bcryptjs"),session=require("express-session"),PgStore=require("connect-pg-simple")(session),{Pool}=require("pg"),path=require("path");
+const app=express();app.set("trust proxy",1);app.use(helmet({contentSecurityPolicy:false}));app.use(express.json({limit:"1mb"}));
+const pool=new Pool({connectionString:process.env.DATABASE_URL,ssl:process.env.NODE_ENV==="production"?{rejectUnauthorized:false}:false});
+app.use(session({store:new PgStore({pool,tableName:"paikari_sessions",createTableIfMissing:true}),name:"pd.sid",secret:process.env.SESSION_SECRET||"temporary-change-this-secret",resave:false,saveUninitialized:false,cookie:{httpOnly:true,sameSite:"lax",secure:process.env.NODE_ENV==="production",maxAge:12*60*60*1000}}));
+const schema=[
+"CREATE TABLE IF NOT EXISTS users(id BIGSERIAL PRIMARY KEY,name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,phone TEXT,password_hash TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'customer' CHECK(role IN ('admin','employee','delivery','customer')),status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','blocked')),shop_name TEXT,address TEXT,created_at TIMESTAMPTZ DEFAULT NOW())",
+"CREATE TABLE IF NOT EXISTS products(id BIGSERIAL PRIMARY KEY,name TEXT NOT NULL,sku TEXT UNIQUE,unit TEXT DEFAULT 'pcs',price NUMERIC(12,2) DEFAULT 0,stock NUMERIC(12,2) DEFAULT 0,active BOOLEAN DEFAULT TRUE,created_at TIMESTAMPTZ DEFAULT NOW())",
+"CREATE TABLE IF NOT EXISTS orders(id BIGSERIAL PRIMARY KEY,customer_id BIGINT REFERENCES users(id),status TEXT DEFAULT 'pending',total NUMERIC(12,2) DEFAULT 0,payment_status TEXT DEFAULT 'due',payment_method TEXT DEFAULT 'cash',delivery_address TEXT,note TEXT,created_at TIMESTAMPTZ DEFAULT NOW())",
+"CREATE TABLE IF NOT EXISTS order_items(id BIGSERIAL PRIMARY KEY,order_id BIGINT REFERENCES orders(id) ON DELETE CASCADE,product_id BIGINT REFERENCES products(id),product_name TEXT NOT NULL,quantity NUMERIC(12,2),unit_price NUMERIC(12,2),line_total NUMERIC(12,2))",
+"CREATE TABLE IF NOT EXISTS payments(id BIGSERIAL PRIMARY KEY,order_id BIGINT REFERENCES orders(id) ON DELETE CASCADE,amount NUMERIC(12,2),method TEXT,reference TEXT,received_by BIGINT REFERENCES users(id),created_at TIMESTAMPTZ DEFAULT NOW())"
+];
+const publicUser=u=>({id:u.id,name:u.name,email:u.email,phone:u.phone,role:u.role,status:u.status,shop_name:u.shop_name,address:u.address});
+const auth=(q,r,n)=>q.session.user?n():r.status(401).json({error:"Please login"});
+const allow=(...roles)=>(q,r,n)=>!q.session.user?r.status(401).json({error:"Please login"}):roles.includes(q.session.user.role)?n():r.status(403).json({error:"Not allowed"});
+app.get("/api/health",async(q,r)=>{try{await pool.query("SELECT 1");r.json({ok:true,database:"connected"})}catch(e){r.status(503).json({ok:false,database:"unavailable"})}});
+app.post("/api/register",async(q,r)=>{const b=q.body||{};if(!b.name||!b.email||!b.password||b.password.length<8)return r.status(400).json({error:"Name, email and password (8+ chars) required"});try{await pool.query("INSERT INTO users(name,email,password_hash,phone,shop_name,address) VALUES($1,$2,$3,$4,$5,$6)",[b.name,b.email.toLowerCase(),await bcrypt.hash(b.password,12),b.phone||null,b.shop_name||null,b.address||null]);r.status(201).json({message:"Registration submitted. Admin approval is required before login."})}catch(e){r.status(409).json({error:"Email already registered"})}});
+app.post("/api/login",async(q,r)=>{const x=await pool.query("SELECT * FROM users WHERE email=$1",[String(q.body?.email||"").toLowerCase()]),u=x.rows[0];if(!u||!await bcrypt.compare(String(q.body?.password||""),u.password_hash))return r.status(401).json({error:"Invalid email or password"});if(u.status!=="approved")return r.status(403).json({error:u.status==="pending"?"Account waiting for admin approval":"Account blocked"});q.session.user=publicUser(u);r.json({user:q.session.user})});
+app.post("/api/logout",(q,r)=>q.session.destroy(()=>r.json({ok:true})));app.get("/api/me",(q,r)=>r.json({user:q.session.user||null}));
+app.get("/api/products",async(q,r)=>{const x=await pool.query("SELECT id,name,sku,unit,price,stock FROM products WHERE active=true ORDER BY name");r.json(x.rows)});
+app.post("/api/products",allow("admin","employee"),async(q,r)=>{const b=q.body||{};if(!b.name)return r.status(400).json({error:"Product name required"});try{const x=await pool.query("INSERT INTO products(name,sku,unit,price,stock) VALUES($1,$2,$3,$4,$5) RETURNING *",[b.name,b.sku||null,b.unit||"pcs",Number(b.price)||0,Number(b.stock)||0]);r.status(201).json(x.rows[0])}catch(e){r.status(400).json({error:"Could not save product. Check SKU uniqueness."})}});
+app.patch("/api/products/:id",allow("admin","employee"),async(q,r)=>{const b=q.body||{},x=await pool.query("UPDATE products SET name=COALESCE($1,name),price=COALESCE($2,price),stock=COALESCE($3,stock),unit=COALESCE($4,unit),active=COALESCE($5,active) WHERE id=$6 RETURNING *",[b.name??null,b.price??null,b.stock??null,b.unit??null,b.active??null,q.params.id]);if(!x.rowCount)return r.status(404).json({error:"Product not found"});r.json(x.rows[0])});
+app.get("/api/users",allow("admin","employee"),async(q,r)=>{const x=await pool.query("SELECT id,name,email,phone,role,status,shop_name,address FROM users ORDER BY created_at DESC");r.json(x.rows)});
+app.patch("/api/users/:id",allow("admin"),async(q,r)=>{const b=q.body||{},x=await pool.query("UPDATE users SET status=COALESCE($1,status),role=COALESCE($2,role) WHERE id=$3 RETURNING id,name,email,role,status",[b.status??null,b.role??null,q.params.id]);if(!x.rowCount)return r.status(404).json({error:"User not found"});r.json(x.rows[0])});
+app.post("/api/orders",allow("customer"),async(q,r)=>{const b=q.body||{};if(!Array.isArray(b.items)||!b.items.length)return r.status(400).json({error:"Cart is empty"});const c=await pool.connect();try{await c.query("BEGIN");let total=0,lines=[];for(const i of b.items){const p=await c.query("SELECT * FROM products WHERE id=$1 AND active=true",[i.product_id]);if(!p.rowCount||Number(i.quantity)<=0||Number(p.rows[0].stock)<Number(i.quantity))throw Error("Invalid product or insufficient stock");const v=p.rows[0],sum=Number(v.price)*Number(i.quantity);total+=sum;lines.push({v,i,sum})}const o=await c.query("INSERT INTO orders(customer_id,total,payment_method,delivery_address,note) VALUES($1,$2,$3,$4,$5) RETURNING id",[q.session.user.id,total,b.payment_method||"cash",b.delivery_address||q.session.user.address||"",b.note||""]);for(const l of lines){await c.query("INSERT INTO order_items(order_id,product_id,product_name,quantity,unit_price,line_total) VALUES($1,$2,$3,$4,$5,$6)",[o.rows[0].id,l.v.id,l.v.name,l.i.quantity,l.v.price,l.sum]);await c.query("UPDATE products SET stock=stock-$1 WHERE id=$2",[l.i.quantity,l.v.id])}await c.query("COMMIT");r.status(201).json({id:o.rows[0].id,total})}catch(e){await c.query("ROLLBACK");r.status(400).json({error:e.message})}finally{c.release()}});
+app.get("/api/orders",auth,async(q,r)=>{const customer=q.session.user.role==="customer",sql="SELECT o.*,u.name customer_name,u.shop_name,COALESCE(json_agg(json_build_object('product_name',i.product_name,'quantity',i.quantity,'line_total',i.line_total)) FILTER(WHERE i.id IS NOT NULL),'[]') items FROM orders o JOIN users u ON u.id=o.customer_id LEFT JOIN order_items i ON i.order_id=o.id "+(customer?"WHERE o.customer_id=$1 ":"")+"GROUP BY o.id,u.name,u.shop_name ORDER BY o.created_at DESC";r.json((await pool.query(sql,customer?[q.session.user.id]:[])).rows)});
+app.patch("/api/orders/:id",allow("admin","employee","delivery"),async(q,r)=>{const x=await pool.query("UPDATE orders SET status=COALESCE($1,status),payment_status=COALESCE($2,payment_status) WHERE id=$3 RETURNING *",[q.body?.status??null,q.body?.payment_status??null,q.params.id]);if(!x.rowCount)return r.status(404).json({error:"Order not found"});r.json(x.rows[0])});
+app.post("/api/orders/:id/payments",allow("admin","employee"),async(q,r)=>{const b=q.body||{};if(!(Number(b.amount)>0))return r.status(400).json({error:"Valid amount required"});const c=await pool.connect();try{await c.query("BEGIN");const o=await c.query("SELECT total FROM orders WHERE id=$1 FOR UPDATE",[q.params.id]);if(!o.rowCount)throw Error("Order not found");await c.query("INSERT INTO payments(order_id,amount,method,reference,received_by) VALUES($1,$2,$3,$4,$5)",[q.params.id,b.amount,b.method||"cash",b.reference||null,q.session.user.id]);const p=await c.query("SELECT COALESCE(SUM(amount),0) paid FROM payments WHERE order_id=$1",[q.params.id]);await c.query("UPDATE orders SET payment_status=CASE WHEN $1>=total THEN 'paid' ELSE 'partial' END WHERE id=$2",[p.rows[0].paid,q.params.id]);await c.query("COMMIT");r.json({paid:p.rows[0].paid})}catch(e){await c.query("ROLLBACK");r.status(400).json({error:e.message})}finally{c.release()}});
+app.get("/api/dashboard",allow("admin","employee"),async(q,r)=>{const [p,u,o,d]=await Promise.all([pool.query("SELECT COUNT(*) n FROM products WHERE active"),pool.query("SELECT COUNT(*) n FROM users WHERE role='customer' AND status='approved'"),pool.query("SELECT COUNT(*) n,COALESCE(SUM(total),0) sales FROM orders"),pool.query("SELECT COUNT(*) n FROM orders WHERE status='pending'")]);r.json({products:p.rows[0].n,customers:u.rows[0].n,orders:o.rows[0].n,sales:o.rows[0].sales,pending:d.rows[0].n})});
+app.get("/",(q,r)=>r.sendFile(path.join(__dirname,"public","index.html")));app.use(express.static(path.join(__dirname,"public")));
+async function start(){for(const s of schema)await pool.query(s);if(!process.env.ADMIN_PASSWORD)throw Error("Set ADMIN_PASSWORD in Render environment");const email=(process.env.ADMIN_USERNAME||"admin").toLowerCase(),hash=await bcrypt.hash(process.env.ADMIN_PASSWORD,12);await pool.query("INSERT INTO users(name,email,password_hash,role,status) VALUES('Paikari Dokan Admin',$1,$2,'admin','approved') ON CONFLICT(email) DO UPDATE SET role='admin',status='approved',password_hash=EXCLUDED.password_hash",[email,hash]);const port=process.env.PORT||10000;app.listen(port,()=>console.log("PAIKARI DOKAN ready on "+port))}
+start().catch(e=>{console.error("Startup failed:",e.message);process.exit(1)});
